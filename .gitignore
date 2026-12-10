@@ -12,3 +12,14 @@ figures/
 */*.ipynb
 *.ipynb
 .claude
+
+# [fall26] never commit data, checkpoints, logs or exports
+logs/
+checkpoints/
+dataset_cache/
+exports/
+*.pt
+*.pth
+*.npz
+*.hdf5
+*.h5

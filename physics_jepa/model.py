@@ -217,3 +217,61 @@ def get_autoencoder(dims, in_chans=2):
     encoder = ConvEncoder(dims=dims, in_chans=in_chans)
     decoder = ConvDecoder(dims=list(reversed(dims)), out_chans=in_chans)
     return encoder, decoder
+
+# ---------------------------------------------------------------------------
+# [eigfloor] Our criterion: a floor on every eigenvalue of the embedding covariance.
+#
+# Rows = encoded tokens of every piece in the batch (same rows as VICReg), columns = channels.
+# The covariance matrix C (channels x channels) is square and symmetric; its eigenvalues are the
+# spread (variance) of the cloud of rows along each principal direction. VICReg only checks the
+# diagonal of C (each column's spread) and the off-diagonal (copying between columns) separately;
+# a dead direction at an angle (e.g. two columns that copy each other) shows up directly as an
+# eigenvalue near 0. The penalty is VICReg's hinge applied to eigenvalues:
+#     R(Z) = mean_k max(0, eig_floor - eigenvalue_k)
+# applied to predictions and targets separately, then averaged.
+# Loss = sim_coeff * MSE(pred, target) + eig_coeff * R.
+# ---------------------------------------------------------------------------
+def _eig_floor_penalty(z, eig_floor):
+    """z: (N, C) rows. Returns (penalty, eigenvalues detached)."""
+    z = z.float()
+    z = z - z.mean(dim=0)
+    n, c = z.shape
+    cov = (z.T @ z) / max(1, n - 1)                 # (C, C), symmetric
+    evals = torch.linalg.eigvalsh(cov)              # ascending; eigenvalues only (stable backward)
+    penalty = F.relu(eig_floor - evals).mean()
+    return penalty, evals.detach()
+
+
+def _rankme_from_eigs(evals):
+    """Effective rank (RankMe, Garrido et al. 2022) from covariance eigenvalues (singular values = sqrt)."""
+    s = evals.clamp_min(0).sqrt()
+    p = s / (s.sum() + 1e-12)
+    return torch.exp(-(p * torch.log(p + 1e-12)).sum())
+
+
+def eig_floor_loss(x, y, sim_coeff, eig_coeff, eig_floor=1.0):
+    """
+    x: predictions, y: target embeddings, both (B, C, T, H, W).
+    """
+    x = rearrange(x, 'b c t h w -> (b t h w) c')
+    y = rearrange(y, 'b c t h w -> (b t h w) c')
+    n, c = x.shape
+    if n <= c:
+        print(f"[eigfloor] warning: only {n} rows for {c} channels; at most {n - 1} eigenvalues can be non-zero")
+
+    sim_loss = F.mse_loss(x, y)
+    pen_x, ev_x = _eig_floor_penalty(x, eig_floor)
+    pen_y, ev_y = _eig_floor_penalty(y, eig_floor)
+    eig_loss = (pen_x + pen_y) / 2.0
+
+    return {
+        'loss': sim_coeff * sim_loss + eig_coeff * eig_loss,
+        'sim_loss': sim_loss,
+        'eig_loss': eig_loss,
+        'eig_loss_x': pen_x,
+        'eig_loss_y': pen_y,
+        # diagnostics (no gradient): how many directions are below the floor, smallest eigenvalue, effective rank
+        'frac_below_floor_y': (ev_y < eig_floor).float().mean(),
+        'min_eig_y': ev_y[0],
+        'rankme_y': _rankme_from_eigs(ev_y),
+    }

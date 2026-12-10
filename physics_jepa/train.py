@@ -14,6 +14,8 @@ from omegaconf import OmegaConf
 from collections import defaultdict
 import datetime
 import gc
+import random
+import numpy as np
 
 from .data import get_train_dataloader_from_cfg, get_val_dataloader_from_cfg, get_dataset_metadata
 from .model import get_model_and_loss_cnn, get_autoencoder
@@ -29,6 +31,14 @@ class Trainer:
     def __init__(self, cfg, stage="train"):
         self.cfg = cfg
         self.train_cfg = cfg[stage]
+
+        # [seed] Fixed random seed for reproducibility (set with +seed=N on the command line; default 0).
+        seed = int(cfg.get("seed", 0))
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        print(f"[seed] using seed {seed}")
 
         if self.cfg.model.get("vit_equivalency", None) == 'tiny':
             assert self.cfg.model.dims[-1] == 384, "dims must be [48, 96, 192, 384] for tiny vit equivalency"
@@ -119,13 +129,31 @@ class Trainer:
         if not self.is_iterable_dataset:
             distprint(f"starting to train w/ {len(self.train_loader)} batches per device", local_rank=self.rank)
 
-        date_str = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-        out_path = Path(self.cfg.out_path) / f"{run_name}_{date_str}"
+        # [resume] With train.run_dir set, use a fixed folder so a restarted job finds its own checkpoint.
+        run_dir = self.train_cfg.get("run_dir", None)
+        if run_dir is not None:
+            out_path = Path(run_dir)
+        else:
+            date_str = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+            out_path = Path(self.cfg.out_path) / f"{run_name}_{date_str}"
+
+        # [resume] If a checkpoint from an earlier attempt exists, continue from the epoch after it.
+        start_epoch = 0
+        resume_file = out_path / "last.pt"
+        if resume_file.exists():
+            ckpt = torch.load(resume_file, map_location=f"cuda:{self.rank}", weights_only=False)
+            for component, state in zip(model_components, ckpt["components"]):
+                component.load_state_dict(state)
+            optimizer.load_state_dict(ckpt["optimizer"])
+            if lr_scheduler is not None and ckpt.get("lr_scheduler") is not None:
+                lr_scheduler.load_state_dict(ckpt["lr_scheduler"])
+            start_epoch = ckpt["epoch"] + 1
+            distprint(f"[resume] loaded {resume_file}; continuing from epoch {start_epoch}", local_rank=self.rank)
 
         if self.rank == 0:
-            epochs = tqdm(range(self.train_cfg.num_epochs))
+            epochs = tqdm(range(start_epoch, self.train_cfg.num_epochs))
         else:
-            epochs = range(self.train_cfg.num_epochs)
+            epochs = range(start_epoch, self.train_cfg.num_epochs)
 
         for epoch in epochs:
             if self.train_cfg.get("not_from_embeddings", False): # compute embeddings at each epoch
@@ -205,13 +233,30 @@ class Trainer:
             if val_losses_dict is not None:
                 distprint(f"Epoch {epoch} val loss: {val_losses_dict['val/loss']}", local_rank=self.rank)
 
-            if self.rank == 0 and (epoch+1) % self.train_cfg.save_every == 0 and epoch > 0:
+            is_last_epoch = epoch == self.train_cfg.num_epochs - 1
+            if self.rank == 0 and (((epoch+1) % self.train_cfg.save_every == 0 and epoch > 0) or is_last_epoch):  # [resume] always keep the final epoch
                 if not out_path.exists():
                     out_path.mkdir(parents=True)
                     cfg_path = out_path / f"config.yaml"
                     OmegaConf.save(self.cfg, cfg_path)
                 for i, component in enumerate(model_components):
                     torch.save(component.state_dict(), out_path / f"{component.__class__.__name__}_{epoch}.pth")
+
+            # [resume] Full checkpoint after every epoch (weights + optimizer + LR schedule + epoch).
+            # Written to a temp file and then renamed, so a shutdown mid-write can't corrupt it.
+            if self.rank == 0:
+                out_path.mkdir(parents=True, exist_ok=True)
+                if not (out_path / "config.yaml").exists():
+                    OmegaConf.save(self.cfg, out_path / "config.yaml")
+                tmp_file = out_path / "last.pt.tmp"
+                torch.save({
+                    "epoch": epoch,
+                    "components": [c.state_dict() for c in model_components],
+                    "optimizer": optimizer.state_dict(),
+                    "lr_scheduler": lr_scheduler.state_dict() if lr_scheduler is not None else None,
+                }, tmp_file)
+                os.replace(tmp_file, out_path / "last.pt")
+                distprint(f"[resume] epoch {epoch} checkpoint saved to {out_path / 'last.pt'}", local_rank=self.rank)
 
         distprint(f"all checkpoints saved to {out_path}", local_rank=self.rank)
 
@@ -352,6 +397,31 @@ class Trainer:
             from .model import vicreg_loss_bcs
             from functools import partial
             loss_fn = partial(vicreg_loss_bcs, sim_coeff=self.train_cfg.sim_coeff, bcs_coeff=self.train_cfg.bcs_coeff, num_slices=self.train_cfg.num_slices)
+
+        # [methods] Extra choices of anti-collapse term, selected with +model.loss=<name>:
+        #   (not set)          -> VICReg (repo default)
+        #   gaussian_matching  -> SIGReg (above)
+        #   none               -> no anti-collapse term: sim_coeff * MSE only
+        #   eig_floor          -> our eigenvalue-floor criterion (+train.eig_coeff, +train.eig_floor)
+        loss_name = self.cfg.model.get('loss', None)
+        if loss_name == 'none':
+            from .model import vicreg_loss_3d
+            from functools import partial
+            loss_fn = partial(vicreg_loss_3d, sim_coeff=self.train_cfg.sim_coeff, std_coeff=0.0, cov_coeff=0.0, n_chunks=5)
+            distprint("[methods] anti-collapse term: none (MSE only)", local_rank=self.rank)
+        elif loss_name == 'eig_floor':
+            from .model import eig_floor_loss
+            from functools import partial
+            eig_coeff = float(self.train_cfg.get('eig_coeff', 40.0))
+            eig_floor = float(self.train_cfg.get('eig_floor', 1.0))
+            loss_fn = partial(eig_floor_loss, sim_coeff=self.train_cfg.sim_coeff, eig_coeff=eig_coeff, eig_floor=eig_floor)
+            distprint(f"[methods] anti-collapse term: eig_floor (eig_coeff={eig_coeff}, eig_floor={eig_floor})", local_rank=self.rank)
+        elif loss_name == 'gaussian_matching':
+            distprint("[methods] anti-collapse term: SIGReg", local_rank=self.rank)
+        elif loss_name is None:
+            distprint("[methods] anti-collapse term: VICReg", local_rank=self.rank)
+        else:
+            raise ValueError(f"unknown model.loss={loss_name}")
 
         if self.world_size > 1:
             for component in model_components:
