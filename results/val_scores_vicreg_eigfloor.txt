@@ -1,0 +1,4 @@
+MSE on val
+file                      F  linear α  linear ζ  linear      λ   kNN α   kNN ζ     kNN   k
+exports/vicreg_e10.npz    4    0.0487    0.2889  0.1688      1  0.0450  0.2650  0.1550   5
+exports/eigfloor_f1_c40_e10.npz  4    0.0477    0.3159  0.1818      1  0.0572  0.3540  0.2056  10
