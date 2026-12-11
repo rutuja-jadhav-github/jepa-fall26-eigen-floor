@@ -1,0 +1,4 @@
+MSE on val
+file                      F  linear α  linear ζ  linear      λ   kNN α   kNN ζ     kNN   k
+exports/sigreg_e10.npz    4    0.0568    0.2461  0.1515    100  0.0626  0.2402  0.1514  10
+exports/none_e10.npz      4    0.0599    0.2956  0.1778    100  0.0629  0.2461  0.1545  10
