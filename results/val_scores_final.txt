@@ -1,3 +1,6 @@
-MSE on val
+MSE on val 
 file                      F  linear α  linear ζ  linear      λ   kNN α   kNN ζ     kNN   k
 results/eigfloor_f10_c40_e10.npz  4    0.0535    0.2363  0.1449  0.001  0.0654  0.2802  0.1728  10
+
+
+The above are val results on our best performing eigen floor combination from the grid search. We did the val for all grid search combos with 3 epoches (each has its own val result record). then we did a 10 epoch run on the val set again for the best performing one (to keep it comparable with other three model's val scores as they used 10 epoches). This is the record for that. 10 epoch val run for the best performing eigen floor combo - floor 10, weight 40 (final = len_JEPA).
