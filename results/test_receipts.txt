@@ -1,0 +1,4 @@
+receipt len_JEPA.npz  file 93c95d471b36  score.py da90da7af110  F 4  d 256  linear 0.1799  kNN 0.1922
+receipt vicreg_e10.npz  file 2be579c8d0cc  score.py da90da7af110  F 4  d 256  linear 0.1874  kNN 0.2125
+receipt sigreg_e10.npz  file ffd21149ee9b  score.py da90da7af110  F 4  d 256  linear 0.1764  kNN 0.2039
+receipt none_e10.npz  file b30595e60b57  score.py da90da7af110  F 4  d 256  linear 0.2005  kNN 0.1944
