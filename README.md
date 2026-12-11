@@ -1,80 +1,111 @@
-This is the official code repository for the paper [Representation Learning for Spatiotemporal Physical Systems](https://arxiv.org/abs/2603.13227).
+# Eigenvalue floor: preventing representation collapse in a JEPA on `active_matter`
 
-## Installation
+Team **len_JEPA**, NYU Deep Learning (Fall 2026) final project.
 
-**Requirements:** Python 3.10+, PyTorch 2.0+ with CUDA.
+## Where this comes from
 
-Clone the repository and install dependencies:
+This repository is derived from the official code repository for the paper
+[Representation Learning for Spatiotemporal Physical Systems](https://arxiv.org/abs/2603.13227):
+https://github.com/helenqu/physical-representation-learning
 
-```bash
-git clone https://github.com/your-org/physics_jepa_public
-cd physics_jepa_public
-pip install torch torchvision einops omegaconf wandb tqdm h5py psutil scikit-learn timm the-well
-pip install -e .
-```
+Everything here (model, data loading, training loop, VICReg and SIGReg losses) comes from that codebase. Our changes are listed below.
 
-### Environment setup
+**Data:** the `active_matter` dataset from The Well, hosted on Hugging Face:
+https://huggingface.co/datasets/polymathic-ai/active_matter
 
-Edit `scripts/env_setup.sh` to activate your virtual environment and set the path to [The Well](https://github.com/PolymathicAI/the_well) datasets. This file is sourced automatically by all scripts. The `THE_WELL_DATA_DIR` variable is required by all training and finetuning scripts that use The Well data.
+**Evaluation:** `score.py` is the course's scoring script, unchanged.
 
-## Training
+## What we did
 
-### 1. JEPA pretraining
+A JEPA learns by predicting the embedding of future frames from the embedding of past frames. Left alone, it can "collapse": the encoder outputs nearly the same thing for every input, which makes the prediction trivially easy but useless. An anti-collapse term in the loss prevents this.
 
-Pretrain a convolutional JEPA encoder on a physics dataset using the scripts in `scripts/<dataset>/`:
+We compared four anti-collapse choices, all with the course's encoder and config, trained from scratch for 10 epochs with seed 0:
 
-| Dataset | Script |
+| Name | Loss |
 |---|---|
-| Shear flow | `scripts/shear_flow/run_train_jepa.sh` |
-| Rayleigh-Bénard | `scripts/rayleigh_benard/run_train_jepa.sh` |
-| Active matter | `scripts/active_matter/run_train_jepa.sh` |
+| `vicreg` | 2·MSE + 40·spread + 2·covariance (repo default) |
+| `sigreg` | 2·MSE + 1·SIGReg |
+| `none` | 2·MSE only (no anti-collapse term) |
+| `eigfloor_f<floor>_c<weight>` (ours) | 2·MSE + weight · mean over k of max(0, floor − λ_k) |
 
-Config fields `out_path` and `cache_path` control where checkpoints and dataset caches are written. Key training hyperparameters (learning rate, number of epochs, noise level, etc.) are set in the `train:` block of the corresponding config. Config fields can be overridden from the command line by passing `key=value` arguments to the script, e.g.:
+**Our criterion, the eigenvalue floor:** take the embeddings in a batch, compute their 128×128 covariance matrix, and find its eigenvalues λ_k (how much the embeddings spread in each direction). Any direction whose spread falls below the floor is penalised. It is applied to both the predictions and the targets, and the two penalties are averaged. So no direction can shrink towards zero without a cost.
 
+**Choosing the settings:** floor ∈ {1, 10, 40} × weight ∈ {4, 40}, 3 epochs each, chosen by validation score. Selected: **floor 10, weight 40**, then trained for 10 epochs like the baselines.
+
+## Results (test split, 10 epochs)
+
+Scores are MSE on z-scored α and ζ from `score.py` (lower is better). Average = mean of linear and kNN.
+
+| Method | Linear | kNN | Average |
+|---|---|---|---|
+| VICReg | 0.1874 | 0.2125 | 0.1999 |
+| SIGReg | 0.1764 | 0.2039 | 0.1902 |
+| No penalty | 0.2005 | 0.1944 | 0.1975 |
+| **Eigenvalue floor (floor 10, weight 40)** | 0.1799 | 0.1922 | **0.1861** |
+
+Collapse check on the test embeddings (256 numbers per window):
+
+| Method | Numbers that barely vary (std < 1e-4) | Median std |
+|---|---|---|
+| VICReg | 0 | 0.106 |
+| SIGReg | 255 | 0.000038 |
+| No penalty | 256 | 0.000019 |
+| **Eigenvalue floor** | 0 | 0.465 |
+
+In short: all four methods score similarly on the probes (the differences are smaller than the change between validation and test). But SIGReg and no penalty have collapsed in size, while the eigenvalue floor keeps every number alive with the largest spread. The probes do not show this because `score.py` rescales every feature before fitting.
+
+Full scores (α and ζ separately, validation and test, the sweep) are in `results/`.
+
+## What we changed in the original code
+
+- `physics_jepa/train.py`: resume from the last finished epoch, fixed seed, a switch to choose the anti-collapse method (`model.loss`), final epoch always saved. The original file is kept as `physics_jepa/train_orig.py`.
+- `physics_jepa/model.py`: added `eig_floor_loss` (marked `[eigfloor]`). VICReg and SIGReg are unchanged.
+- New: `physics_jepa/export_embeddings.py` (frozen encoder → embeddings in `score.py` format), `scripts/run.sh` (one script for every method), `RUNS.md` (step-by-step guide), `score.py` (course).
+
+## How to run
+
+**Setup** (one GPU; a run needs about 13–14 GB of GPU memory):
 ```bash
-scripts/shear_flow/run_train_jepa.sh train.num_epochs=10 train.lr=5e-4
+git clone https://github.com/rutuja-d-jadhav/jepa-fall26-eigen-floor.git
+cd jepa-fall26-eigen-floor
+pip install -r requirements.txt
+pip install -U "huggingface_hub[cli]"
+
+export SCRATCH=<a folder with ~60 GB free>
+export PYTHONPATH=$(pwd)
+export THE_WELL_DATA_DIR=$SCRATCH/data
+hf download polymathic-ai/active_matter --repo-type dataset --local-dir $THE_WELL_DATA_DIR/active_matter
+```
+If `USER` is not set on your machine (e.g. RunPod), also run `export USER=root`.
+
+**Train** (10 epochs by default; set `EPOCHS=3` for the sweep):
+```bash
+bash scripts/run.sh vicreg
+bash scripts/run.sh sigreg
+bash scripts/run.sh none
+bash scripts/run.sh eigfloor_f10_c40
+```
+Runs go to `$SCRATCH/fall26/runs/<method>_e<epochs>`, logs to `logs/<method>_e<epochs>.out`. Running the same command again resumes an unfinished run. Run one method per GPU at a time.
+
+**Export embeddings and score:**
+```bash
+python -m physics_jepa.export_embeddings --run_dir $SCRATCH/fall26/runs/eigfloor_f10_c40_e10 --out exports/eigfloor_f10_c40_e10.npz
+python score.py exports/eigfloor_f10_c40_e10.npz          # validation
+python score.py --test exports/eigfloor_f10_c40_e10.npz   # test (once, at the end)
 ```
 
-### 2. VideoMAE finetuning (baseline)
+More detail: `RUNS.md`.
 
-Fine-tune a pretrained [VideoMAE](https://github.com/MCG-NJU/VideoMAE) backbone for physical parameter estimation. Set the `CHECKPOINT_PATH` environment variable to the pretrained VideoMAE checkpoint and run the appropriate script:
+## What's in `results/`
 
-| Dataset | Script |
-|---|---|
-| Shear flow | `scripts/shear_flow/run_finetune_videomae.sh` |
-| Rayleigh-Bénard | `scripts/rayleigh_benard/run_finetune_videomae.sh` |
-| Active matter | `scripts/active_matter/run_finetune_videomae.sh` |
+- One folder per run (`vicreg_e10`, `sigreg_e10`, `none_e10`, `eigfloor_f1_c40_e10`, `eigfloor_f10_c40_e10`, and the six 3-epoch sweep runs): trained encoder weights (`ConvEncoder_*.pth`), `config.yaml`, `train.log`.
+- `<run>.npz`: exported embeddings for each run.
+- `len_JEPA.npz`: our submission (the final eigenvalue-floor model).
+- `val_scores_*.txt`, `test_scores.txt`, `test_receipts.txt`: score outputs.
+- `wandb_pod1.tgz`, `wandb_pod2.tgz`: offline Weights & Biases logs.
 
-### 3. JEPA finetuning (parameter estimation)
+## Known limitations
 
-Fine-tune a pretrained JEPA encoder for physical parameter estimation. Set `CHECKPOINT_PATH` to a saved encoder checkpoint and run the appropriate script:
-
-| Dataset | Script |
-|---|---|
-| Shear flow | `scripts/shear_flow/run_finetune_jepa.sh` |
-| Rayleigh-Bénard | `scripts/rayleigh_benard/run_finetune_jepa.sh` |
-| Active matter | `scripts/active_matter/run_finetune_jepa.sh` |
-
-The same configs used for pretraining are reused here; the `ft:` block controls finetuning hyperparameters. A multi-GPU variant is available at `scripts/shear_flow/run_finetune_jepa_ddp.sh`.
-
-## Baselines
-
-### 4. DISCO finetuning
-
-[DISCO](https://arxiv.org/abs/2401.09246) is a latent-space parameter estimation baseline. It operates on precomputed DISCO latent representations rather than raw data. Pass the path to a directory of DISCO inference outputs as the first argument:
-
-```bash
-scripts/run_finetune_disco.sh /path/to/disco_inference_shear_flow
-```
-
-The data directory name must match one of the dataset keys in `physics_jepa/baselines/disco.py` (e.g. `disco_inference_shear_flow`, `disco_inference_rayleigh_benard`, `disco_inference_active_matter`).
-
-### 5. MPP finetuning
-
-Fine-tune a pretrained [MPP](https://github.com/PolymathicAI/multiple_physics_pretraining) (Multiple Physics Pretraining) model for physical parameter estimation. Pass the dataset name and path to a pretrained MPP checkpoint:
-
-```bash
-scripts/run_mpp_param_estimation.sh shear_flow /path/to/MPP_AViT_Ti
-```
-
-`--dataset_name` should match the corresponding dataset directory name in `THE_WELL_DATA_DIR`. The checkpoint save directory can be controlled via the `CHECKPOINT_DIR` environment variable (defaults to `./checkpoints`).
+- One seed per method; differences between methods on test are small relative to the validation-to-test change.
+- For the eigenvalue floor, 3-epoch runs scored better than 10-epoch runs on validation; we did not test whether the baselines behave the same way.
+- The original repo's multi-GPU code does not work as written; all runs used a single GPU.
