@@ -1,0 +1,1087 @@
+diff --git a/.gitignore b/.gitignore
+index 6ae2a81..9130634 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -12,3 +12,14 @@ figures/
+ */*.ipynb
+ *.ipynb
+ .claude
++
++# [fall26] never commit data, checkpoints, logs or exports
++logs/
++checkpoints/
++dataset_cache/
++exports/
++*.pt
++*.pth
++*.npz
++*.hdf5
++*.h5
+diff --git a/ENV.md b/ENV.md
+new file mode 100644
+index 0000000..cdf96d0
+--- /dev/null
++++ b/ENV.md
+@@ -0,0 +1,60 @@
++# Environment
++
++## Where the reported runs were trained
++
++All results in the report and in `results/` were produced on RunPod GPU pods with this image:
++
++| Item | Value |
++|---|---|
++| Container image | `runpod/pytorch:2.1.0-cu1320-torch280-ubuntu2404` |
++| PyTorch | 2.8.0 |
++| CUDA | 13.2.0 (host driver must support CUDA 13.2 or later) |
++| OS | Ubuntu 24.04 |
++| Python | the image's default Python 3 (exact minor version not recorded) |
++| Precision | fp32 (no mixed precision or autocast in the training code) |
++| Extra packages | installed on top of the image with `pip install -r requirements.txt` |
++
++GPUs used:
++
++| GPU | Memory | Runs |
++|---|---|---|
++| NVIDIA RTX 4090 | 24 GB | VICReg (10 ep), eigenvalue floor default τ=1 (10 ep), eigenvalue floor final τ=10, w=40 (10 ep); each run alone on the GPU |
++| NVIDIA RTX PRO 6000 | 96 GB | SIGReg and no penalty (10 ep), run at the same time on one GPU; the 6 sweep runs (3 ep), 3 at a time |
++
++One training run needs about 13–14 GB of GPU memory, so a 24 GB GPU fits one run at a time. All runs use a single GPU: the repository's multi-GPU code does not work as written.
++
++A 1-epoch VICReg test was also run on an NYU HPC A100 (40 GB) in a Python 3.11 conda environment; it is not part of the reported results.
++
++## Setting up
++
++```bash
++git clone https://github.com/rutuja-d-jadhav/jepa-fall26-eigen-floor.git
++cd jepa-fall26-eigen-floor
++pip install -r requirements.txt
++pip install -U "huggingface_hub[cli]"
++
++export SCRATCH=<a folder with ~60 GB free>
++export PYTHONPATH=$(pwd)
++export THE_WELL_DATA_DIR=$SCRATCH/data
++hf download polymathic-ai/active_matter --repo-type dataset --local-dir $THE_WELL_DATA_DIR/active_matter
++```
++
++If `USER` is not set (as on RunPod), also run `export USER=root`; the config reads it.
++
++The dataset is about 49 GB (88 files: `train/`, `valid/`, `test/`).
++
++## Running
++
++Training, export and scoring commands are in `README.md` and `RUNS.md`.
++
++Collapse metrics need only numpy and run on a laptop:
++
++```bash
++python scripts/collapse_metrics.py results/vicreg_e10.npz results/sigreg_e10.npz \
++    results/none_e10.npz results/len_JEPA.npz
++```
++
++## Reproducibility notes
++
++- Seed 0 for Python, NumPy and PyTorch (`[seed]` in `physics_jepa/train.py`). cuDNN determinism flags are not set, so reruns match only up to floating-point noise.
++- Different runs used different GPU types, and some shared a GPU (see above). Code, config and seed are the same for all runs.
+diff --git a/README.md b/README.md
+index 50202b0..1870e17 100644
+--- a/README.md
++++ b/README.md
+@@ -1,80 +1,111 @@
+-This is the official code repository for the paper [Representation Learning for Spatiotemporal Physical Systems](https://arxiv.org/abs/2603.13227).
++# Eigenvalue floor: preventing representation collapse in a JEPA on `active_matter`
+ 
+-## Installation
++Team **len_JEPA**, NYU Deep Learning (Fall 2026) final project.
+ 
+-**Requirements:** Python 3.10+, PyTorch 2.0+ with CUDA.
++## Where this comes from
+ 
+-Clone the repository and install dependencies:
++This repository is derived from the official code repository for the paper
++[Representation Learning for Spatiotemporal Physical Systems](https://arxiv.org/abs/2603.13227):
++https://github.com/helenqu/physical-representation-learning
+ 
+-```bash
+-git clone https://github.com/your-org/physics_jepa_public
+-cd physics_jepa_public
+-pip install torch torchvision einops omegaconf wandb tqdm h5py psutil scikit-learn timm the-well
+-pip install -e .
+-```
++Everything here (model, data loading, training loop, VICReg and SIGReg losses) comes from that codebase. Our changes are listed below.
+ 
+-### Environment setup
++**Data:** the `active_matter` dataset from The Well, hosted on Hugging Face:
++https://huggingface.co/datasets/polymathic-ai/active_matter
+ 
+-Edit `scripts/env_setup.sh` to activate your virtual environment and set the path to [The Well](https://github.com/PolymathicAI/the_well) datasets. This file is sourced automatically by all scripts. The `THE_WELL_DATA_DIR` variable is required by all training and finetuning scripts that use The Well data.
++**Evaluation:** `score.py` is the course's scoring script, unchanged.
+ 
+-## Training
++## What we did
+ 
+-### 1. JEPA pretraining
++A JEPA learns by predicting the embedding of future frames from the embedding of past frames. Left alone, it can "collapse": the encoder outputs nearly the same thing for every input, which makes the prediction trivially easy but useless. An anti-collapse term in the loss prevents this.
+ 
+-Pretrain a convolutional JEPA encoder on a physics dataset using the scripts in `scripts/<dataset>/`:
++We compared four anti-collapse choices, all with the course's encoder and config, trained from scratch for 10 epochs with seed 0:
+ 
+-| Dataset | Script |
++| Name | Loss |
+ |---|---|
+-| Shear flow | `scripts/shear_flow/run_train_jepa.sh` |
+-| Rayleigh-Bénard | `scripts/rayleigh_benard/run_train_jepa.sh` |
+-| Active matter | `scripts/active_matter/run_train_jepa.sh` |
++| `vicreg` | 2·MSE + 40·spread + 2·covariance (repo default) |
++| `sigreg` | 2·MSE + 1·SIGReg |
++| `none` | 2·MSE only (no anti-collapse term) |
++| `eigfloor_f<floor>_c<weight>` (ours) | 2·MSE + weight · mean over k of max(0, floor − λ_k) |
+ 
+-Config fields `out_path` and `cache_path` control where checkpoints and dataset caches are written. Key training hyperparameters (learning rate, number of epochs, noise level, etc.) are set in the `train:` block of the corresponding config. Config fields can be overridden from the command line by passing `key=value` arguments to the script, e.g.:
++**Our criterion, the eigenvalue floor:** take the embeddings in a batch, compute their 128×128 covariance matrix, and find its eigenvalues λ_k (how much the embeddings spread in each direction). Any direction whose spread falls below the floor is penalised. It is applied to both the predictions and the targets, and the two penalties are averaged. So no direction can shrink towards zero without a cost.
+ 
+-```bash
+-scripts/shear_flow/run_train_jepa.sh train.num_epochs=10 train.lr=5e-4
+-```
++**Choosing the settings:** floor ∈ {1, 10, 40} × weight ∈ {4, 40}, 3 epochs each, chosen by validation score. Selected: **floor 10, weight 40**, then trained for 10 epochs like the baselines.
+ 
+-### 2. VideoMAE finetuning (baseline)
++## Results (test split, 10 epochs)
+ 
+-Fine-tune a pretrained [VideoMAE](https://github.com/MCG-NJU/VideoMAE) backbone for physical parameter estimation. Set the `CHECKPOINT_PATH` environment variable to the pretrained VideoMAE checkpoint and run the appropriate script:
++Scores are MSE on z-scored α and ζ from `score.py` (lower is better). Average = mean of linear and kNN.
+ 
+-| Dataset | Script |
+-|---|---|
+-| Shear flow | `scripts/shear_flow/run_finetune_videomae.sh` |
+-| Rayleigh-Bénard | `scripts/rayleigh_benard/run_finetune_videomae.sh` |
+-| Active matter | `scripts/active_matter/run_finetune_videomae.sh` |
++| Method | Linear | kNN | Average |
++|---|---|---|---|
++| VICReg | 0.1874 | 0.2125 | 0.1999 |
++| SIGReg | 0.1764 | 0.2039 | 0.1902 |
++| No penalty | 0.2005 | 0.1944 | 0.1975 |
++| **Eigenvalue floor (floor 10, weight 40)** | 0.1799 | 0.1922 | **0.1861** |
+ 
+-### 3. JEPA finetuning (parameter estimation)
++Collapse check on the test embeddings (256 numbers per window):
+ 
+-Fine-tune a pretrained JEPA encoder for physical parameter estimation. Set `CHECKPOINT_PATH` to a saved encoder checkpoint and run the appropriate script:
++| Method | Numbers that barely vary (std < 1e-4) | Median std |
++|---|---|---|
++| VICReg | 0 | 0.106 |
++| SIGReg | 255 | 0.000038 |
++| No penalty | 256 | 0.000019 |
++| **Eigenvalue floor** | 0 | 0.465 |
+ 
+-| Dataset | Script |
+-|---|---|
+-| Shear flow | `scripts/shear_flow/run_finetune_jepa.sh` |
+-| Rayleigh-Bénard | `scripts/rayleigh_benard/run_finetune_jepa.sh` |
+-| Active matter | `scripts/active_matter/run_finetune_jepa.sh` |
++In short: all four methods score similarly on the probes (the differences are smaller than the change between validation and test). But SIGReg and no penalty have collapsed in size, while the eigenvalue floor keeps every number alive with the largest spread. The probes do not show this because `score.py` rescales every feature before fitting.
+ 
+-The same configs used for pretraining are reused here; the `ft:` block controls finetuning hyperparameters. A multi-GPU variant is available at `scripts/shear_flow/run_finetune_jepa_ddp.sh`.
++Full scores (α and ζ separately, validation and test, the sweep) are in `results/`.
+ 
+-## Baselines
++## What we changed in the original code
+ 
+-### 4. DISCO finetuning
++- `physics_jepa/train.py`: resume from the last finished epoch, fixed seed, a switch to choose the anti-collapse method (`model.loss`), final epoch always saved. The original file is kept as `physics_jepa/train_orig.py`.
++- `physics_jepa/model.py`: added `eig_floor_loss` (marked `[eigfloor]`). VICReg and SIGReg are unchanged.
++- New: `physics_jepa/export_embeddings.py` (frozen encoder → embeddings in `score.py` format), `scripts/run.sh` (one script for every method), `RUNS.md` (step-by-step guide), `score.py` (course).
+ 
+-[DISCO](https://arxiv.org/abs/2401.09246) is a latent-space parameter estimation baseline. It operates on precomputed DISCO latent representations rather than raw data. Pass the path to a directory of DISCO inference outputs as the first argument:
++## How to run
+ 
++**Setup** (one GPU; a run needs about 13–14 GB of GPU memory):
+ ```bash
+-scripts/run_finetune_disco.sh /path/to/disco_inference_shear_flow
++git clone https://github.com/rutuja-d-jadhav/jepa-fall26-eigen-floor.git
++cd jepa-fall26-eigen-floor
++pip install -r requirements.txt
++pip install -U "huggingface_hub[cli]"
++
++export SCRATCH=<a folder with ~60 GB free>
++export PYTHONPATH=$(pwd)
++export THE_WELL_DATA_DIR=$SCRATCH/data
++hf download polymathic-ai/active_matter --repo-type dataset --local-dir $THE_WELL_DATA_DIR/active_matter
+ ```
++If `USER` is not set on your machine (e.g. RunPod), also run `export USER=root`.
+ 
+-The data directory name must match one of the dataset keys in `physics_jepa/baselines/disco.py` (e.g. `disco_inference_shear_flow`, `disco_inference_rayleigh_benard`, `disco_inference_active_matter`).
+-
+-### 5. MPP finetuning
+-
+-Fine-tune a pretrained [MPP](https://github.com/PolymathicAI/multiple_physics_pretraining) (Multiple Physics Pretraining) model for physical parameter estimation. Pass the dataset name and path to a pretrained MPP checkpoint:
++**Train** (10 epochs by default; set `EPOCHS=3` for the sweep):
++```bash
++bash scripts/run.sh vicreg
++bash scripts/run.sh sigreg
++bash scripts/run.sh none
++bash scripts/run.sh eigfloor_f10_c40
++```
++Runs go to `$SCRATCH/fall26/runs/<method>_e<epochs>`, logs to `logs/<method>_e<epochs>.out`. Running the same command again resumes an unfinished run. Run one method per GPU at a time.
+ 
++**Export embeddings and score:**
+ ```bash
+-scripts/run_mpp_param_estimation.sh shear_flow /path/to/MPP_AViT_Ti
++python -m physics_jepa.export_embeddings --run_dir $SCRATCH/fall26/runs/eigfloor_f10_c40_e10 --out exports/eigfloor_f10_c40_e10.npz
++python score.py exports/eigfloor_f10_c40_e10.npz          # validation
++python score.py --test exports/eigfloor_f10_c40_e10.npz   # test (once, at the end)
+ ```
+ 
+-`--dataset_name` should match the corresponding dataset directory name in `THE_WELL_DATA_DIR`. The checkpoint save directory can be controlled via the `CHECKPOINT_DIR` environment variable (defaults to `./checkpoints`).
++More detail: `RUNS.md`.
++
++## What's in `results/`
++
++- One folder per run (`vicreg_e10`, `sigreg_e10`, `none_e10`, `eigfloor_f1_c40_e10`, `eigfloor_f10_c40_e10`, and the six 3-epoch sweep runs): trained encoder weights (`ConvEncoder_*.pth`), `config.yaml`, `train.log`.
++- `<run>.npz`: exported embeddings for each run.
++- `len_JEPA.npz`: our submission (the final eigenvalue-floor model).
++- `val_scores_*.txt`, `test_scores.txt`, `test_receipts.txt`: score outputs.
++- `wandb_pod1.tgz`, `wandb_pod2.tgz`: offline Weights & Biases logs.
++
++## Known limitations
++
++- One seed per method; differences between methods on test are small relative to the validation-to-test change.
++- For the eigenvalue floor, 3-epoch runs scored better than 10-epoch runs on validation; we did not test whether the baselines behave the same way.
++- The original repo's multi-GPU code does not work as written; all runs used a single GPU.
+diff --git a/RUNS.md b/RUNS.md
+new file mode 100644
+index 0000000..991a3e3
+--- /dev/null
++++ b/RUNS.md
+@@ -0,0 +1,58 @@
++# Fall 2026 runs: how to train, export and score
++
++## Every session
++```bash
++source $SCRATCH/miniforge3/bin/activate
++conda activate $SCRATCH/envs/jepa
++export HF_HOME=$SCRATCH/hf_cache
++export PIP_CACHE_DIR=$SCRATCH/pip_cache
++export PYTHONPATH=$SCRATCH/physical-representation-learning
++export THE_WELL_DATA_DIR=$SCRATCH/data
++cd $SCRATCH/physical-representation-learning
++```
++
++## Methods
++All use `configs/train_activematter_fall26.yaml` and **seed 0**; **10 epochs** unless `EPOCHS=...` is given. Only the anti-collapse term differs.
++
++| Name | Loss |
++|---|---|
++| `vicreg` | 2·MSE + 40·spread + 2·covariance (repo default) |
++| `sigreg` | 2·MSE + 1·SIGReg |
++| `none` | 2·MSE only, expected to collapse |
++| `eigfloor_f<floor>_c<weight>` | 2·MSE + weight·mean(max(0, floor − eigenvalue)) over the covariance eigenvalues |
++
++## Train (in a GPU session)
++```bash
++bash scripts/run.sh vicreg sigreg none                # baselines, 10 epochs
++EPOCHS=3 bash scripts/run.sh eigfloor_f1_c4 eigfloor_f10_c4 eigfloor_f40_c4      # sweep, part 1
++EPOCHS=3 bash scripts/run.sh eigfloor_f1_c40 eigfloor_f10_c40 eigfloor_f40_c40   # sweep, part 2
++bash scripts/run.sh eigfloor_f<best>_c<best>          # final run, 10 epochs
++```
++- Run folder: `$SCRATCH/fall26/runs/<method>_e<epochs>` (`last.pt`, `ConvEncoder_<epoch>.pth`, `config.yaml`). Log: `logs/<method>_e<epochs>.out`.
++- **Sweep:** floor ∈ {1, 10, 40} × weight ∈ {4, 40}, 3 epochs each, chosen by `score.py` validation MSE (not by training loss). The final run starts fresh at 10 epochs.
++- **Resume:** run the same command again in a new session; it continues after the last finished epoch.
++- **Never start the same method twice at the same time** (both would write to the same folder). Check with `ps -u $USER | grep python`.
++- **Teammates in parallel:** each person runs different methods in their own `$SCRATCH`. Agree who runs what.
++
++Progress: `grep "\[resume\]" logs/*.out` (one line per finished epoch).
++
++Quick smoke test of a new method (a few minutes, separate folder):
++```bash
++python -m physics_jepa.train_jepa configs/train_activematter_fall26.yaml train.num_epochs=1 +train.steps=50 \
++  +train.run_dir=$SCRATCH/fall26/runs/smoke_eigfloor +model.loss=eig_floor --dry_run
++```
++
++## Export embeddings (GPU) and score (CPU is fine)
++```bash
++python -m physics_jepa.export_embeddings --run_dir $SCRATCH/fall26/runs/vicreg_e10 --out exports/vicreg_e10.npz
++python -m physics_jepa.export_embeddings --random --out exports/random.npz      # untrained reference
++python score.py exports/*.npz                                                  # validation MSE
++```
++- Same `--pool` (default `meanstd`, 256 numbers per window) for every method.
++- The exporter also prints collapse diagnostics: dead dimensions, RankMe, share of the top direction.
++- `python score.py --test ...` **only once, at the very end**.
++
++## Changes to the original repo (for the report's diff: `git diff upstream/main`)
++- `physics_jepa/train.py`: resume (`[resume]`), fixed seed (`[seed]`), method switch (`[methods]`), final epoch always saved.
++- `physics_jepa/model.py`: `eig_floor_loss` (`[eigfloor]`); VICReg and SIGReg unchanged.
++- New: `physics_jepa/export_embeddings.py`, `scripts/run.sh`, `RUNS.md`.
+diff --git a/configs/train_activematter_fall26.yaml b/configs/train_activematter_fall26.yaml
+new file mode 100644
+index 0000000..44a0cb0
+--- /dev/null
++++ b/configs/train_activematter_fall26.yaml
+@@ -0,0 +1,49 @@
++defaults:
++  - dataset: active_matter
++  - model: conv_small
++  - ft: linear
++
++dataset:
++  num_frames: 4
++
++model:
++  objective: "jepa"
++  dims: [16, 32, 64, 128, 128]
++  num_res_blocks: [3, 3, 3, 9, 3]
++
++train:
++  num_epochs: 30
++  batch_size: 8
++  target_global_batch_size: 256
++  report_every: 100
++  save_every: 2
++  include_labels: false
++  sim_coeff: 2
++  std_coeff: 40
++  cov_coeff: 2
++  bcs_coeff: 1
++  num_slices: 1024
++  predict_n_steps: false
++  lr_scheduler: "cosine"
++  lr_scheduler_warmup_epochs: 2
++  min_lr: 1e-6
++  lr: 1e-3
++  weight_decay: 0.05
++  noise_std: 1.0
++  run_name: "noise-std-1.0"
++  distributed: false
++
++ft:
++  task: "regression"
++  use_attentive_pooling: false
++  lr_scheduler: "cosine"
++  lr_scheduler_warmup_epochs: 2
++  min_lr: 0
++  lr: 1e-3
++  weight_decay: 0.01
++  noise_std: 0.0
++  run_name: "activematter-jepa-FT"
++  distributed: false
++
++out_path: "/scratch/${oc.env:USER}/fall26/checkpoints"
++cache_path: "/scratch/${oc.env:USER}/fall26/dataset_cache"
+diff --git a/physics_jepa/export_embeddings.py b/physics_jepa/export_embeddings.py
+new file mode 100644
+index 0000000..aa87f28
+--- /dev/null
++++ b/physics_jepa/export_embeddings.py
+@@ -0,0 +1,152 @@
++"""[export] Turn a trained encoder into the .npz file that score.py expects.
++
++For every window of every split (stride 1, the same windows as the training loader and score.py),
++the frozen encoder sees the window's context frames, and its output (C channels x grid) is pooled
++over the grid into one vector per window:
++    --pool mean      -> C numbers      (128 for conv_small)
++    --pool meanstd   -> 2C numbers     (256 for conv_small; default)
++Use the SAME --pool for every method you compare.
++
++Usage (from the repo folder, start-of-session lines already run, on a GPU node):
++    python -m physics_jepa.export_embeddings --run_dir $SCRATCH/fall26/runs/vicreg --out exports/vicreg.npz
++    python -m physics_jepa.export_embeddings --random --out exports/random.npz          # untrained reference
++    python score.py exports/vicreg.npz exports/random.npz                               # val MSE
++
++Quick plumbing test (CPU is fine, but the file will NOT pass score.py because windows are missing):
++    python -m physics_jepa.export_embeddings --random --max_files 1 --device cpu --out /tmp/test.npz
++
++Reading each trajectory once and sliding windows over it in memory gives exactly the same inputs as
++the training loader (same channel order, same bilinear resize to 224, no noise), but reads ~8x less data.
++"""
++import argparse
++import os
++import time
++from pathlib import Path
++
++import h5py
++import numpy as np
++import torch
++import torch.nn.functional as F
++from omegaconf import OmegaConf
++
++from .model import get_model_and_loss_cnn
++from .utils.hydra import compose
++
++FOLDERS = {"train": "train", "val": "valid", "test": "test"}
++FIELD_GROUPS = ("t0_fields", "t1_fields", "t2_fields")  # same order as the training loader
++
++
++def load_trajectory(f, obj, resolution):
++    """All frames of one simulation as a (C, T, H, W) float32 tensor, channels in loader order."""
++    parts = []
++    for group in FIELD_GROUPS:
++        if group not in f:
++            continue
++        for _, ds in f[group].items():
++            if not isinstance(ds, h5py.Dataset):
++                continue
++            a = ds[obj]                                   # (T, H, W, *components)
++            parts.append(a.reshape(a.shape[0], a.shape[1], a.shape[2], -1))
++    traj = np.concatenate(parts, axis=-1).astype(np.float32)   # (T, H, W, C)
++    t = torch.from_numpy(traj).permute(3, 0, 1, 2).contiguous()  # (C, T, H, W)
++    if resolution is not None and tuple(t.shape[-2:]) != (resolution, resolution):
++        t = F.interpolate(t, size=(resolution, resolution), mode="bilinear", align_corners=False)
++    return t
++
++
++def pool(emb, how):
++    flat = emb.flatten(2).float()                      # (B, C, grid)
++    if how == "mean":
++        return flat.mean(-1)
++    if how == "meanstd":
++        return torch.cat([flat.mean(-1), flat.std(-1)], dim=1)
++    raise ValueError(how)
++
++
++@torch.no_grad()
++def export_split(encoder, cfg, split, args, device):
++    data_dir = Path(os.environ["THE_WELL_DATA_DIR"]) / cfg.dataset.name / "data" / FOLDERS[split]
++    paths = sorted([*data_dir.rglob("*.h5"), *data_dir.rglob("*.hdf5")])
++    if args.max_files:
++        paths = paths[: args.max_files]
++    nf = int(cfg.dataset.num_frames)
++    X, Y, ids = [], [], []
++    for path in paths:
++        with h5py.File(path, "r") as f:
++            first = f["t0_fields"][next(iter(f["t0_fields"]))]
++            n_obj, T = first.shape[:2]
++            label = (float(f["scalars"]["alpha"][()]), float(f["scalars"]["zeta"][()]))
++            for obj in range(n_obj):
++                traj = load_trajectory(f, obj, cfg.dataset.get("resolution", None)).to(device)
++                starts = list(range(T - 2 * nf + 1))
++                for i in range(0, len(starts), args.batch):
++                    ts = starts[i : i + args.batch]
++                    batch = torch.stack([traj[:, t : t + nf] for t in ts])  # (B, C, F, H, W): context frames
++                    X.append(pool(encoder(batch), args.pool).cpu().numpy())
++                    Y.extend([label] * len(ts))
++                    ids.extend([f"{path.name}:{obj}:{t}" for t in ts])
++                del traj
++        print(f"  {split}: {path.name} done ({len(ids)} windows so far)", flush=True)
++    return np.concatenate(X).astype(np.float32), np.asarray(Y, dtype=np.float64), np.array(ids, dtype=str)
++
++
++def diagnostics(Xtr):
++    """Collapse checks on the train embeddings: dead dimensions and effective rank (RankMe)."""
++    Xc = Xtr - Xtr.mean(0)
++    std = Xtr.std(0)
++    s = np.linalg.svd(Xc.astype(np.float64), compute_uv=False)
++    p = s / (s.sum() + 1e-12)
++    rankme = float(np.exp(-(p * np.log(p + 1e-12)).sum()))
++    ev = s ** 2
++    top1 = float(ev[0] / (ev.sum() + 1e-12))
++    print(f"[diagnostics] train X: {Xtr.shape[1]} dims | dims with std < 1e-4: {(std < 1e-4).sum()} | "
++          f"median std {np.median(std):.4g} | RankMe {rankme:.1f} | top direction holds {100 * top1:.1f}% of variance")
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    src = ap.add_mutually_exclusive_group(required=True)
++    src.add_argument("--run_dir", help="run folder containing last.pt and config.yaml")
++    src.add_argument("--random", action="store_true", help="untrained encoder (reference point)")
++    ap.add_argument("--encoder_pth", default=None, help="optional: a specific ConvEncoder_<epoch>.pth instead of last.pt")
++    ap.add_argument("--config", default="configs/train_activematter_fall26.yaml", help="used with --random")
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--pool", default="meanstd", choices=["mean", "meanstd"])
++    ap.add_argument("--batch", type=int, default=32)
++    ap.add_argument("--device", default="cuda")
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--max_files", type=int, default=0, help="testing only: limit files per split")
++    args = ap.parse_args()
++
++    torch.manual_seed(args.seed)
++    cfg = OmegaConf.load(Path(args.run_dir) / "config.yaml") if args.run_dir else compose(args.config)
++    encoder, _, _ = get_model_and_loss_cnn(
++        cfg.model.dims, cfg.model.num_res_blocks, cfg.dataset.num_frames, in_chans=cfg.dataset.num_chans)
++    if args.run_dir:
++        if args.encoder_pth:
++            state = torch.load(args.encoder_pth, map_location="cpu")
++            print(f"[export] loaded {args.encoder_pth}")
++        else:
++            ckpt = torch.load(Path(args.run_dir) / "last.pt", map_location="cpu", weights_only=False)
++            state = ckpt["components"][0]
++            print(f"[export] loaded encoder from {args.run_dir}/last.pt (epoch index {ckpt['epoch']})")
++        encoder.load_state_dict({k.replace("module.", ""): v for k, v in state.items()})
++    else:
++        print(f"[export] random (untrained) encoder, seed {args.seed}")
++    device = torch.device(args.device)
++    encoder.eval().to(device)
++
++    out = {"num_frames": np.int64(cfg.dataset.num_frames)}
++    t_start = time.time()
++    for split in ("train", "val", "test"):
++        X, Y, ids = export_split(encoder, cfg, split, args, device)
++        out[f"X_{split}"], out[f"y_{split}"], out[f"ids_{split}"] = X, Y, ids
++        print(f"[export] {split}: X {X.shape}", flush=True)
++    diagnostics(out["X_train"])
++    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
++    np.savez(args.out, **out)
++    print(f"[export] saved {args.out} in {(time.time() - t_start) / 60:.1f} min")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/physics_jepa/model.py b/physics_jepa/model.py
+index 5a8ba20..a4aaf81 100644
+--- a/physics_jepa/model.py
++++ b/physics_jepa/model.py
+@@ -216,4 +216,62 @@ def get_decoder(dims):
+ def get_autoencoder(dims, in_chans=2):
+     encoder = ConvEncoder(dims=dims, in_chans=in_chans)
+     decoder = ConvDecoder(dims=list(reversed(dims)), out_chans=in_chans)
+-    return encoder, decoder
+\ No newline at end of file
++    return encoder, decoder
++
++# ---------------------------------------------------------------------------
++# [eigfloor] Our criterion: a floor on every eigenvalue of the embedding covariance.
++#
++# Rows = encoded tokens of every piece in the batch (same rows as VICReg), columns = channels.
++# The covariance matrix C (channels x channels) is square and symmetric; its eigenvalues are the
++# spread (variance) of the cloud of rows along each principal direction. VICReg only checks the
++# diagonal of C (each column's spread) and the off-diagonal (copying between columns) separately;
++# a dead direction at an angle (e.g. two columns that copy each other) shows up directly as an
++# eigenvalue near 0. The penalty is VICReg's hinge applied to eigenvalues:
++#     R(Z) = mean_k max(0, eig_floor - eigenvalue_k)
++# applied to predictions and targets separately, then averaged.
++# Loss = sim_coeff * MSE(pred, target) + eig_coeff * R.
++# ---------------------------------------------------------------------------
++def _eig_floor_penalty(z, eig_floor):
++    """z: (N, C) rows. Returns (penalty, eigenvalues detached)."""
++    z = z.float()
++    z = z - z.mean(dim=0)
++    n, c = z.shape
++    cov = (z.T @ z) / max(1, n - 1)                 # (C, C), symmetric
++    evals = torch.linalg.eigvalsh(cov)              # ascending; eigenvalues only (stable backward)
++    penalty = F.relu(eig_floor - evals).mean()
++    return penalty, evals.detach()
++
++
++def _rankme_from_eigs(evals):
++    """Effective rank (RankMe, Garrido et al. 2022) from covariance eigenvalues (singular values = sqrt)."""
++    s = evals.clamp_min(0).sqrt()
++    p = s / (s.sum() + 1e-12)
++    return torch.exp(-(p * torch.log(p + 1e-12)).sum())
++
++
++def eig_floor_loss(x, y, sim_coeff, eig_coeff, eig_floor=1.0):
++    """
++    x: predictions, y: target embeddings, both (B, C, T, H, W).
++    """
++    x = rearrange(x, 'b c t h w -> (b t h w) c')
++    y = rearrange(y, 'b c t h w -> (b t h w) c')
++    n, c = x.shape
++    if n <= c:
++        print(f"[eigfloor] warning: only {n} rows for {c} channels; at most {n - 1} eigenvalues can be non-zero")
++
++    sim_loss = F.mse_loss(x, y)
++    pen_x, ev_x = _eig_floor_penalty(x, eig_floor)
++    pen_y, ev_y = _eig_floor_penalty(y, eig_floor)
++    eig_loss = (pen_x + pen_y) / 2.0
++
++    return {
++        'loss': sim_coeff * sim_loss + eig_coeff * eig_loss,
++        'sim_loss': sim_loss,
++        'eig_loss': eig_loss,
++        'eig_loss_x': pen_x,
++        'eig_loss_y': pen_y,
++        # diagnostics (no gradient): how many directions are below the floor, smallest eigenvalue, effective rank
++        'frac_below_floor_y': (ev_y < eig_floor).float().mean(),
++        'min_eig_y': ev_y[0],
++        'rankme_y': _rankme_from_eigs(ev_y),
++    }
+diff --git a/physics_jepa/train.py b/physics_jepa/train.py
+index d1e119d..0c6e4f5 100644
+--- a/physics_jepa/train.py
++++ b/physics_jepa/train.py
+@@ -14,6 +14,8 @@ from omegaconf import OmegaConf
+ from collections import defaultdict
+ import datetime
+ import gc
++import random
++import numpy as np
+ 
+ from .data import get_train_dataloader_from_cfg, get_val_dataloader_from_cfg, get_dataset_metadata
+ from .model import get_model_and_loss_cnn, get_autoencoder
+@@ -30,6 +32,14 @@ class Trainer:
+         self.cfg = cfg
+         self.train_cfg = cfg[stage]
+ 
++        # [seed] Fixed random seed for reproducibility (set with +seed=N on the command line; default 0).
++        seed = int(cfg.get("seed", 0))
++        random.seed(seed)
++        np.random.seed(seed)
++        torch.manual_seed(seed)
++        torch.cuda.manual_seed_all(seed)
++        print(f"[seed] using seed {seed}")
++
+         if self.cfg.model.get("vit_equivalency", None) == 'tiny':
+             assert self.cfg.model.dims[-1] == 384, "dims must be [48, 96, 192, 384] for tiny vit equivalency"
+             assert self.cfg.dataset.get('resolution', None) == 224, "resolution must be 224 for tiny vit equivalency"
+@@ -119,13 +129,31 @@ class Trainer:
+         if not self.is_iterable_dataset:
+             distprint(f"starting to train w/ {len(self.train_loader)} batches per device", local_rank=self.rank)
+ 
+-        date_str = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+-        out_path = Path(self.cfg.out_path) / f"{run_name}_{date_str}"
++        # [resume] With train.run_dir set, use a fixed folder so a restarted job finds its own checkpoint.
++        run_dir = self.train_cfg.get("run_dir", None)
++        if run_dir is not None:
++            out_path = Path(run_dir)
++        else:
++            date_str = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
++            out_path = Path(self.cfg.out_path) / f"{run_name}_{date_str}"
++
++        # [resume] If a checkpoint from an earlier attempt exists, continue from the epoch after it.
++        start_epoch = 0
++        resume_file = out_path / "last.pt"
++        if resume_file.exists():
++            ckpt = torch.load(resume_file, map_location=f"cuda:{self.rank}", weights_only=False)
++            for component, state in zip(model_components, ckpt["components"]):
++                component.load_state_dict(state)
++            optimizer.load_state_dict(ckpt["optimizer"])
++            if lr_scheduler is not None and ckpt.get("lr_scheduler") is not None:
++                lr_scheduler.load_state_dict(ckpt["lr_scheduler"])
++            start_epoch = ckpt["epoch"] + 1
++            distprint(f"[resume] loaded {resume_file}; continuing from epoch {start_epoch}", local_rank=self.rank)
+ 
+         if self.rank == 0:
+-            epochs = tqdm(range(self.train_cfg.num_epochs))
++            epochs = tqdm(range(start_epoch, self.train_cfg.num_epochs))
+         else:
+-            epochs = range(self.train_cfg.num_epochs)
++            epochs = range(start_epoch, self.train_cfg.num_epochs)
+ 
+         for epoch in epochs:
+             if self.train_cfg.get("not_from_embeddings", False): # compute embeddings at each epoch
+@@ -205,7 +233,8 @@ class Trainer:
+             if val_losses_dict is not None:
+                 distprint(f"Epoch {epoch} val loss: {val_losses_dict['val/loss']}", local_rank=self.rank)
+ 
+-            if self.rank == 0 and (epoch+1) % self.train_cfg.save_every == 0 and epoch > 0:
++            is_last_epoch = epoch == self.train_cfg.num_epochs - 1
++            if self.rank == 0 and (((epoch+1) % self.train_cfg.save_every == 0 and epoch > 0) or is_last_epoch):  # [resume] always keep the final epoch
+                 if not out_path.exists():
+                     out_path.mkdir(parents=True)
+                     cfg_path = out_path / f"config.yaml"
+@@ -213,6 +242,22 @@ class Trainer:
+                 for i, component in enumerate(model_components):
+                     torch.save(component.state_dict(), out_path / f"{component.__class__.__name__}_{epoch}.pth")
+ 
++            # [resume] Full checkpoint after every epoch (weights + optimizer + LR schedule + epoch).
++            # Written to a temp file and then renamed, so a shutdown mid-write can't corrupt it.
++            if self.rank == 0:
++                out_path.mkdir(parents=True, exist_ok=True)
++                if not (out_path / "config.yaml").exists():
++                    OmegaConf.save(self.cfg, out_path / "config.yaml")
++                tmp_file = out_path / "last.pt.tmp"
++                torch.save({
++                    "epoch": epoch,
++                    "components": [c.state_dict() for c in model_components],
++                    "optimizer": optimizer.state_dict(),
++                    "lr_scheduler": lr_scheduler.state_dict() if lr_scheduler is not None else None,
++                }, tmp_file)
++                os.replace(tmp_file, out_path / "last.pt")
++                distprint(f"[resume] epoch {epoch} checkpoint saved to {out_path / 'last.pt'}", local_rank=self.rank)
++
+         distprint(f"all checkpoints saved to {out_path}", local_rank=self.rank)
+ 
+     def step(self, batch, model_components, loss_fn, device, log=False):
+@@ -353,6 +398,31 @@ class Trainer:
+             from functools import partial
+             loss_fn = partial(vicreg_loss_bcs, sim_coeff=self.train_cfg.sim_coeff, bcs_coeff=self.train_cfg.bcs_coeff, num_slices=self.train_cfg.num_slices)
+ 
++        # [methods] Extra choices of anti-collapse term, selected with +model.loss=<name>:
++        #   (not set)          -> VICReg (repo default)
++        #   gaussian_matching  -> SIGReg (above)
++        #   none               -> no anti-collapse term: sim_coeff * MSE only
++        #   eig_floor          -> our eigenvalue-floor criterion (+train.eig_coeff, +train.eig_floor)
++        loss_name = self.cfg.model.get('loss', None)
++        if loss_name == 'none':
++            from .model import vicreg_loss_3d
++            from functools import partial
++            loss_fn = partial(vicreg_loss_3d, sim_coeff=self.train_cfg.sim_coeff, std_coeff=0.0, cov_coeff=0.0, n_chunks=5)
++            distprint("[methods] anti-collapse term: none (MSE only)", local_rank=self.rank)
++        elif loss_name == 'eig_floor':
++            from .model import eig_floor_loss
++            from functools import partial
++            eig_coeff = float(self.train_cfg.get('eig_coeff', 40.0))
++            eig_floor = float(self.train_cfg.get('eig_floor', 1.0))
++            loss_fn = partial(eig_floor_loss, sim_coeff=self.train_cfg.sim_coeff, eig_coeff=eig_coeff, eig_floor=eig_floor)
++            distprint(f"[methods] anti-collapse term: eig_floor (eig_coeff={eig_coeff}, eig_floor={eig_floor})", local_rank=self.rank)
++        elif loss_name == 'gaussian_matching':
++            distprint("[methods] anti-collapse term: SIGReg", local_rank=self.rank)
++        elif loss_name is None:
++            distprint("[methods] anti-collapse term: VICReg", local_rank=self.rank)
++        else:
++            raise ValueError(f"unknown model.loss={loss_name}")
++
+         if self.world_size > 1:
+             for component in model_components:
+                 component = DDP(component.to(self.rank), device_ids=[self.rank])
+diff --git a/requirements.txt b/requirements.txt
+index 8725b7b..19c718c 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,15 +1,26 @@
+-torch>=2.0.0
+-numpy>=1.24.0
+-einops>=0.6.0
+-omegaconf>=2.3.0
+-hydra-core>=1.3.0
+-tqdm>=4.0.0
+-wandb>=0.15.0
+-h5py>=3.0.0
+-scikit-learn>=1.0.0
+-scikit-image>=0.19.0
+-Pillow>=9.0.0
+-timm>=0.9.0
+-psutil>=5.0.0
+-ruamel.yaml>=0.17.0
+-the-well
+\ No newline at end of file
++# Pinned dependencies for jepa-fall26-eigen-floor.
++#
++# The reported runs used the RunPod image runpod/pytorch:2.1.0-cu1320-torch280-ubuntu2404
++# (PyTorch 2.8.0, CUDA 13.2), with these packages installed on top via
++# `pip install -r requirements.txt`. The training environments were not saved, so
++# `pip freeze` output is not available. torch is pinned to the image's exact version;
++# the other versions are those pip resolved from PyPI as of 2026-12-11 (the training
++# dates), for Python 3.12 on Linux. See ENV.md.
++
++torch==2.8.0
++torchvision==0.23.0
++numpy==2.5.5
++einops==0.8.2
++omegaconf==2.3.1
++hydra-core==1.3.8
++tqdm==4.70.1
++wandb==0.31.3
++h5py==3.16.0
++scikit-learn==1.10.0
++scikit-image==0.26.0
++Pillow==13.0.0
++timm==1.0.32
++psutil==7.2.2
++ruamel.yaml==0.19.1
++the-well==1.1.0
++huggingface_hub==2.7.0
+\ No newline at end of file
+diff --git a/score.py b/score.py
+new file mode 100644
+index 0000000..2f79fd1
+--- /dev/null
++++ b/score.py
+@@ -0,0 +1,177 @@
++"""Score frozen embeddings of active_matter.
++
++Usage: python score.py [--test] team.npz ...
++
++The .npz holds, in the same sample order within each split:
++    X_train, X_val, X_test         embeddings, N x d, d <= 1024
++    y_train, y_val, y_test         raw labels, N x 2 (alpha, zeta)
++    ids_train, ids_val, ids_test   N strings "file:object:t0", from the loader's ds.index
++    num_frames                     an integer
++
++One row per sample of the codebase's loader, for all samples of all splits
++(12,950 / 1,776 / 1,924 with 4 frames; fewer with more frames).
++Prints val MSE, or test MSE with --test (final numbers only), followed by a
++receipt line per file to include with your submission.
++"""
++
++import argparse
++import hashlib
++import os
++import zipfile
++from pathlib import Path
++
++import h5py
++import numpy as np
++from sklearn.linear_model import Ridge
++from sklearn.neighbors import KNeighborsRegressor
++from sklearn.preprocessing import StandardScaler
++
++SPLITS = ("train", "val", "test")
++FOLDERS = {"train": "train", "val": "valid", "test": "test"}  # folder names in The Well
++MAX_DIM = 1024
++PENALTIES = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)  # weight decay of the linear layer
++NEIGHBOURS = (5, 10, 20, 50)
++
++
++def reference(data_dir, num_frames, cache={}):
++    """For each split, the expected ids and their labels (alpha, zeta), read from the dataset."""
++    if num_frames not in cache:
++        ref = {}
++        for s in SPLITS:
++            labels = {}
++            folder = Path(data_dir) / "data" / FOLDERS[s]
++            for path in sorted([*folder.rglob("*.h5"), *folder.rglob("*.hdf5")]):  # as the codebase's loader
++                with h5py.File(path, "r") as f:
++                    field = f["t0_fields"][next(iter(f["t0_fields"]))]
++                    n_objects, n_steps = field.shape[:2]
++                    label = (float(f["scalars"]["alpha"][()]), float(f["scalars"]["zeta"][()]))
++                for o in range(n_objects):
++                    for t in range(n_steps - 2 * num_frames + 1):
++                        labels[f"{path.name}:{o}:{t}"] = label
++            if not labels:
++                raise ValueError(f"no {FOLDERS[s]} windows of {num_frames} frames found under {data_dir} "
++                             f"(set THE_WELL_DATA_DIR, or pass --data)")
++            ref[s] = labels
++        cache[num_frames] = ref
++    return cache[num_frames]
++
++
++def check_ids(s, ids, expected):
++    seen = set(ids)
++    if len(seen) != len(ids):
++        raise ValueError(f"ids_{s} has {len(ids) - len(seen)} duplicate samples")
++    missing, extra = expected.keys() - seen, seen - expected.keys()
++    if missing or extra:
++        example = f", e.g. missing {min(missing)}" if missing else f", e.g. unexpected {min(extra)}"
++        raise ValueError(f"ids_{s} has {len(ids)} samples, expected all {len(expected)} windows: "
++                         f"{len(missing)} missing, {len(extra)} unexpected{example}")
++
++
++def load(path, data_dir):
++    if not Path(path).is_file():
++        raise ValueError("file not found")
++    if not zipfile.is_zipfile(path):
++        raise ValueError("not an .npz file")
++    data = np.load(path)
++    num_frames = data["num_frames"]
++    if num_frames.shape != () or num_frames.dtype.kind not in "iu" or num_frames < 1:
++        raise ValueError(f"num_frames must be one positive integer, got {num_frames!r}")
++    num_frames = int(num_frames)
++    ref = reference(data_dir, num_frames)
++    X, y = {}, {}
++    for s in SPLITS:
++        X[s] = data[f"X_{s}"]  # converted to float64 only after the shape checks
++        given = data[f"y_{s}"].astype(np.float64)
++        try:
++            ids = data[f"ids_{s}"]
++        except ValueError:  # saved with dtype object, which needs pickle
++            ids = np.empty(0, dtype=object)
++        if ids.dtype.kind == "S":  # byte strings, e.g. from h5py
++            ids = ids.astype(str)
++        if ids.dtype.kind != "U":
++            raise ValueError(f"ids_{s} must be an array of strings (np.array of str), got dtype {ids.dtype}")
++        ids = ids.tolist()
++
++        if X[s].ndim != 2:
++            raise ValueError(f"X_{s} has shape {X[s].shape}, expected N x d")
++        if X[s].shape[1] > MAX_DIM:
++            raise ValueError(f"{X[s].shape[1]} dimensions, at most {MAX_DIM} allowed")
++        if X[s].shape[1] != X["train"].shape[1]:
++            raise ValueError(f"X_{s} has shape {X[s].shape}, expected N x {X['train'].shape[1]}")
++        X[s] = X[s].astype(np.float64)
++        if not np.isfinite(X[s]).all():
++            raise ValueError(f"X_{s} contains NaN or inf")
++        if len(ids) != len(X[s]) or given.shape != (len(X[s]), 2):
++            raise ValueError(f"X_{s}, y_{s} and ids_{s} have shapes {X[s].shape}, {given.shape} and "
++                             f"({len(ids)},), expected N x d, N x 2 and (N,)")
++        check_ids(s, ids, ref[s])
++
++        y[s] = np.array([ref[s][i] for i in ids])
++        wrong = ~np.isclose(given, y[s], rtol=1e-4, atol=1e-4).all(axis=1)
++        if wrong.any():
++            i = int(np.argmax(wrong))
++            raise ValueError(f"y_{s} differs from the dataset's labels in {wrong.sum()} rows, e.g. row {i} "
++                             f"({ids[i]}) is {given[i].tolist()}, expected {y[s][i].tolist()} as alpha, zeta: "
++                             f"are X, y and ids in the same order?")
++    return X, y, num_frames
++
++
++def standardize(arrays):
++    scaler = StandardScaler().fit(arrays["train"])
++    return {s: scaler.transform(arrays[s]) for s in SPLITS}
++
++
++def mse(model, X, y):
++    """MSE of each parameter, alpha and zeta."""
++    return ((model.predict(X) - y) ** 2).mean(axis=0)
++
++
++def probe(make_model, settings, X, y, split):
++    """Fit one model per setting on train, keep the best on val, score it on `split`."""
++    models = {v: make_model(v).fit(X["train"], y["train"]) for v in settings}
++    best = min(settings, key=lambda v: mse(models[v], X["val"], y["val"]).mean())
++    return best, mse(models[best], X[split], y[split])
++
++
++def score(path, data_dir, split="val"):
++    X, y, num_frames = load(path, data_dir)
++    X, y = standardize(X), standardize(y)
++    linear = probe(lambda p: Ridge(alpha=p), PENALTIES, X, y, split)
++    knn = probe(lambda k: KNeighborsRegressor(n_neighbors=k), NEIGHBOURS, X, y, split)
++    return (num_frames, X["train"].shape[1]), linear, knn
++
++
++def fingerprint(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("paths", nargs="+")
++    ap.add_argument("--test", action="store_true", help="print the test MSE (final numbers only)")
++    ap.add_argument("--data", default=None, help="active_matter folder (default: $THE_WELL_DATA_DIR/active_matter)")
++    args = ap.parse_args()
++    data_dir = args.data or Path(os.environ.get("THE_WELL_DATA_DIR", ".")) / "active_matter"
++    split = "test" if args.test else "val"
++
++    print(f"MSE on {split}")
++    print(f"{'file':<24} {'F':>2} {'linear α':>9} {'linear ζ':>9} {'linear':>7} {'λ':>6}"
++          f" {'kNN α':>7} {'kNN ζ':>7} {'kNN':>7} {'k':>3}")
++    receipts = []
++    for path in args.paths:
++        try:
++            (frames, d), (penalty, lin), (k, knn) = score(path, data_dir, split)
++        except Exception as error:  # report every file, never stop the batch
++            message = str(error) if isinstance(error, ValueError) else f"{type(error).__name__}: {error}"
++            print(f"{path:<24} invalid: {message}")
++            continue
++        print(f"{path:<24} {frames:2d} {lin[0]:9.4f} {lin[1]:9.4f} {lin.mean():7.4f} {penalty:6g}"
++              f" {knn[0]:7.4f} {knn[1]:7.4f} {knn.mean():7.4f} {k:3d}")
++        receipts.append(f"receipt {Path(path).name}  file {fingerprint(path)}  score.py {fingerprint(__file__)}"
++                        f"  F {frames}  d {d}  linear {lin.mean():.4f}  kNN {knn.mean():.4f}")
++    if args.test:
++        print("", *receipts, sep="\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/collapse_metrics.py b/scripts/collapse_metrics.py
+new file mode 100644
+index 0000000..2064538
+--- /dev/null
++++ b/scripts/collapse_metrics.py
+@@ -0,0 +1,83 @@
++"""Collapse metrics for exported JEPA embeddings (score.py .npz format).
++
++For each file and each split (train, val, test) this prints, computed on the
++256-number window summaries X_<split>:
++
++  RankMe       effective number of directions used: exp(entropy) of the
++               normalised singular values of the centred embeddings
++               (Garrido et al., 2022). 1 = one line, d = all directions equal.
++  top_share    share of total variance in the largest principal direction
++               (largest covariance eigenvalue / sum of eigenvalues).
++  vary         number of dimensions whose std across windows is >= 1e-4.
++  tiny         number of dimensions whose std is < 1e-4 (barely vary).
++  median_std   median over dimensions of each dimension's std (absolute size).
++
++RankMe ignores absolute size, so a collapsed model can still score high;
++read it together with `vary` and `median_std`.
++
++Usage (from the repo root):
++  python scripts/collapse_metrics.py results/vicreg_e10.npz results/sigreg_e10.npz \
++      results/none_e10.npz results/len_JEPA.npz > results/collapse_metrics.txt
++"""
++import sys
++from pathlib import Path
++
++import numpy as np
++
++SPLITS = ("train", "val", "test")
++TINY = 1e-4
++
++
++def metrics(X):
++    X = np.asarray(X, dtype=np.float64)
++    Xc = X - X.mean(axis=0)
++    n = Xc.shape[0]
++
++    # Covariance eigenvalues = variance along each principal direction.
++    cov = Xc.T @ Xc / max(1, n - 1)
++    evals = np.clip(np.linalg.eigvalsh(cov), 0.0, None)
++
++    # RankMe uses singular values (square roots of the eigenvalues; the
++    # constant factor sqrt(n - 1) cancels after normalising).
++    s = np.sqrt(evals)
++    p = s / (s.sum() + 1e-12)
++    rankme = float(np.exp(-(p * np.log(p + 1e-12)).sum()))
++
++    top_share = float(evals.max() / (evals.sum() + 1e-12))
++
++    std = X.std(axis=0)
++    tiny = int((std < TINY).sum())
++
++    return {
++        "rankme": rankme,
++        "top_share": top_share,
++        "vary": X.shape[1] - tiny,
++        "tiny": tiny,
++        "median_std": float(np.median(std)),
++        "d": X.shape[1],
++        "n": n,
++    }
++
++
++def main(paths):
++    if not paths:
++        print(__doc__)
++        sys.exit(1)
++
++    for split in SPLITS:
++        print(f"\n== {split} ==")
++        print(f"{'file':<24} {'n':>6} {'d':>4} {'RankMe':>8} {'top_share':>10} "
++              f"{'vary':>5} {'tiny':>5} {'median_std':>11}")
++        for path in paths:
++            data = np.load(path)
++            key = f"X_{split}"
++            if key not in data:
++                print(f"{Path(path).name:<24} (no {key})")
++                continue
++            m = metrics(data[key])
++            print(f"{Path(path).name:<24} {m['n']:>6} {m['d']:>4} {m['rankme']:>8.1f} "
++                  f"{m['top_share']:>9.1%} {m['vary']:>5} {m['tiny']:>5} {m['median_std']:>11.2e}")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1:])
+diff --git a/scripts/run.sh b/scripts/run.sh
+new file mode 100644
+index 0000000..ebd4e87
+--- /dev/null
++++ b/scripts/run.sh
+@@ -0,0 +1,36 @@
++#!/bin/bash
++# Start training for one or more methods, in the background, inside your GPU session.
++#
++#   bash scripts/run.sh vicreg sigreg none                 # baselines, 10 epochs
++#   bash scripts/run.sh eigfloor_f1_c40                    # our criterion: floor 1, weight 40
++#   EPOCHS=3 bash scripts/run.sh eigfloor_f1_c4 eigfloor_f10_c4 eigfloor_f40_c4    # short sweep runs
++#
++# Methods: vicreg | sigreg | none | eigfloor_f<floor>_c<weight>
++# All use the course config and seed 0; epochs = 10 unless EPOCHS=... is given.
++# Runs keep going if the browser tab closes. If the session ends, run the same command
++# in a new session and each run continues after its last finished epoch.
++# Run folder: $SCRATCH/fall26/runs/<method>_e<epochs>    Log: logs/<method>_e<epochs>.out
++
++EPOCHS=${EPOCHS:-10}
++SEED=0
++CONFIG=configs/train_activematter_fall26.yaml
++
++export WANDB_MODE=offline
++mkdir -p logs
++
++for m in "$@"; do
++  if   [ "$m" = vicreg ]; then extra=""                                  # 2*MSE + 40*spread + 2*covariance
++  elif [ "$m" = sigreg ]; then extra="+model.loss=gaussian_matching"     # 2*MSE + 1*SIGReg
++  elif [ "$m" = none ];   then extra="+model.loss=none"                  # 2*MSE only
++  elif [[ "$m" =~ ^eigfloor_f([0-9.]+)_c([0-9.]+)$ ]]; then              # 2*MSE + weight*eigenvalue floor
++       extra="+model.loss=eig_floor +train.eig_floor=${BASH_REMATCH[1]} +train.eig_coeff=${BASH_REMATCH[2]}"
++  else echo "unknown method '$m' (choose: vicreg sigreg none eigfloor_f<floor>_c<weight>)"; exit 1
++  fi
++  name=${m}_e${EPOCHS}
++  run_dir=$SCRATCH/fall26/runs/$name
++  mkdir -p "$run_dir"
++  WANDB_DIR=$run_dir nohup python -m physics_jepa.train_jepa $CONFIG \
++      train.num_epochs=$EPOCHS +train.run_dir=$run_dir +seed=$SEED $extra \
++      >> logs/$name.out 2>&1 &
++  echo "started $name (log: logs/$name.out)"
++done
