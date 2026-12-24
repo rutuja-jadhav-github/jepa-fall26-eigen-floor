@@ -2,7 +2,9 @@
 
 Team **len_JEPA**, NYU Deep Learning (Fall 2026) final project.
 
-## Where this comes from
+[![Link to our presentation](jepathumbnail.png)](https://youtu.be/akYMLoMazFk)
+
+## Context
 
 This repository is derived from the official code repository for the paper
 [Representation Learning for Spatiotemporal Physical Systems](https://arxiv.org/abs/2603.13227):
@@ -15,7 +17,7 @@ https://huggingface.co/datasets/polymathic-ai/active_matter
 
 **Evaluation:** `score.py` is the course's scoring script, unchanged.
 
-## What we did
+## Our Contribution
 
 A JEPA learns by predicting the embedding of future frames from the embedding of past frames. Left alone, it can "collapse": the encoder outputs nearly the same thing for every input, which makes the prediction trivially easy but useless. An anti-collapse term in the loss prevents this.
 
