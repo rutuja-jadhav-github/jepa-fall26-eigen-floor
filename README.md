@@ -2,6 +2,8 @@
 
 Team **len_JEPA**, NYU Deep Learning (Fall 2026) final project.
 
+Link to our presentation:
+
 [![Link to our presentation](jepathumbnail.png)](https://youtu.be/akYMLoMazFk)
 
 ## Context
